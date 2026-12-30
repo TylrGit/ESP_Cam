@@ -1,0 +1,9 @@
+profiles:
+  esp32cam:
+    fqbn: esp32:esp32:esp32cam
+    port: COM7
+    port_config:
+      baudrate: "115200"
+
+default_profile: esp32cam
+default_fqbn: esp32:esp32:esp32cam
