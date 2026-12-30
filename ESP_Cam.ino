@@ -3,125 +3,78 @@
 #include <WebServer.h>
 #include "esp_camera.h"
 #include "img_converters.h"
-
-#define PWDN_GPIO_NUM     32
-#define RESET_GPIO_NUM    -1
-#define XCLK_GPIO_NUM      0
-#define SIOD_GPIO_NUM     26
-#define SIOC_GPIO_NUM     27
-#define Y9_GPIO_NUM       35
-#define Y8_GPIO_NUM       34
-#define Y7_GPIO_NUM       39
-#define Y6_GPIO_NUM       36
-#define Y5_GPIO_NUM       21
-#define Y4_GPIO_NUM       19
-#define Y3_GPIO_NUM       18
-#define Y2_GPIO_NUM        5
-#define VSYNC_GPIO_NUM    25
-#define HREF_GPIO_NUM     23
-#define PCLK_GPIO_NUM     22
-
-const char* WIFI_SSID = "r0b_guest";
-const char* WIFI_PASS = "blackcat";
+#include "camera_config.h"
 
 WebServer server(80);
 
-size_t sendJpgChunk(void* arg, size_t index, const void* data, size_t len) {
-  if (len) server.sendContent((const char*)data, len);
+struct JpgOut { uint8_t* buf; size_t cap; size_t len; bool overflow; };
+
+size_t storeJpg(void* arg, size_t index, const void* data, size_t len) {
+  JpgOut* out = (JpgOut*)arg;
+  if (index + len > out->cap) { out->overflow = true; return 0; }
+  if (len) memcpy(out->buf + index, data, len);
+  out->len = index + len;
   return len;
 }
 
-void handleCapture(int region=0);
-
-void handleCapture(int region) {
+void handleCapture() {
   camera_fb_t* fb = esp_camera_fb_get();
   if (!fb) {
     server.send(500, "text/plain", "Camera capture failed");
     return;
   }
 
-  size_t width = fb->width;
-  size_t stripHeight = fb->height / 4;
-  size_t pixels = width * stripHeight;
-  size_t start = region * pixels;   // first pixel of this strip
+  size_t pixels = fb->width * fb->height;
 
-  // green channel only, packed into the front of the buffer
+  // Grayscale from the green channel, written to the first half of the buffer
   for (size_t i = 0; i < pixels; i++) {
-    uint8_t hi = fb->buf[2 * (start + i)];
-    uint8_t lo = fb->buf[2 * (start + i) + 1];
+    uint8_t hi = fb->buf[2 * i];
+    uint8_t lo = fb->buf[2 * i + 1];
     fb->buf[i] = (((hi & 0x07) << 3) | (lo >> 5)) << 2;
   }
 
-  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.send(200, "image/jpeg", "");
-  bool ok = fmt2jpg_cb(fb->buf, pixels, width, stripHeight,
-                       PIXFORMAT_GRAYSCALE, 80, sendJpgChunk, nullptr);
-  server.sendContent("");
+  // The JPEG is built in the second half
+  JpgOut out = { fb->buf + pixels, fb->len - pixels, 0, false };
+  bool ok = fmt2jpg_cb(fb->buf, pixels, fb->width, fb->height,
+                       PIXFORMAT_GRAYSCALE, 95, storeJpg, &out);
+
+  if (ok && !out.overflow) {
+    server.send_P(200, "image/jpeg", (const char*)out.buf, out.len);
+  } else {
+    server.send(500, "text/plain", "JPEG conversion failed");
+  }
   esp_camera_fb_return(fb);
-
-  if (!ok) Serial.println("JPEG conversion failed");
 }
-
-void handleCapture0() { handleCapture(0); }
-void handleCapture1() { handleCapture(1); }
-void handleCapture2() { handleCapture(2); }
-void handleCapture3() { handleCapture(3); }
 
 void handleRoot() {
   server.send(200, "text/html",
     "<!doctype html><link rel='icon' href='data:,'>"
-    "<style>img{display:block;width:100%}</style>"
-    "<img src='/capture0'><img src='/capture1'>"
-    "<img src='/capture2'><img src='/capture3'>");
+    "<img src='/capture' style='width:100%'>");
 }
 
+void setFlash(bool on) {
+  digitalWrite(FLASH_LED_PIN, on ? HIGH : LOW);
+  server.send(200, "text/plain", on ? "Flash on" : "Flash off");
+}
 
 void setup() {
   Serial.begin(115200);
+  pinMode(FLASH_LED_PIN, OUTPUT);
+  digitalWrite(FLASH_LED_PIN, LOW);
   delay(300);
 
-  camera_config_t config = {};
-  config.ledc_channel = LEDC_CHANNEL_0;
-  config.ledc_timer = LEDC_TIMER_0;
-  config.pin_d0 = Y2_GPIO_NUM;
-  config.pin_d1 = Y3_GPIO_NUM;
-  config.pin_d2 = Y4_GPIO_NUM;
-  config.pin_d3 = Y5_GPIO_NUM;
-  config.pin_d4 = Y6_GPIO_NUM;
-  config.pin_d5 = Y7_GPIO_NUM;
-  config.pin_d6 = Y8_GPIO_NUM;
-  config.pin_d7 = Y9_GPIO_NUM;
-  config.pin_xclk = XCLK_GPIO_NUM;
-  config.pin_pclk = PCLK_GPIO_NUM;
-  config.pin_vsync = VSYNC_GPIO_NUM;
-  config.pin_href = HREF_GPIO_NUM;
-  config.pin_sccb_sda = SIOD_GPIO_NUM;
-  config.pin_sccb_scl = SIOC_GPIO_NUM;
-  config.pin_pwdn = PWDN_GPIO_NUM;
-  config.pin_reset = RESET_GPIO_NUM;
-
-  config.xclk_freq_hz = 10000000;
-  config.pixel_format = PIXFORMAT_RGB565;
-  config.frame_size = FRAMESIZE_UXGA;
-  config.fb_location = CAMERA_FB_IN_PSRAM;
-  config.jpeg_quality = 12;
-  config.fb_count = 1;
-  config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
-
-
+  camera_config_t config = makeCameraConfig();
   esp_err_t err = esp_camera_init(&config);
   if (err != ESP_OK) {
     Serial.printf("Camera init failed: 0x%x\n", err);
     return;
   }
 
-  // When changing settings must write on or off when changing!
   sensor_t* s = esp_camera_sensor_get();
   s->set_vflip(s, 1);
-  s->set_colorbar(s, 0);
 
   WiFi.begin(WIFI_SSID, WIFI_PASS);
-  WiFi.setSleep(false);   // often makes transfers faster and steadier
+  WiFi.setSleep(false);
   Serial.print("Connecting to Wi-Fi");
   while (WiFi.status() != WL_CONNECTED) {
     delay(500);
@@ -129,16 +82,11 @@ void setup() {
   }
 
   server.on("/", handleRoot);
-  //server.on("/capture", handleCapture);
-  server.on("/capture0", handleCapture0);
-  server.on("/capture1", handleCapture1);
-  server.on("/capture2", handleCapture2);
-  server.on("/capture3", handleCapture3);
-  server.onNotFound([]() {
-    Serial.printf("404: %s\n", server.uri().c_str());
-    server.send(404, "text/plain", "Not found");
-  });
+  server.on("/capture", handleCapture);
+  server.on("/flash_on",  []() { setFlash(true); });
+  server.on("/flash_off", []() { setFlash(false); });
   server.begin();
+
   Serial.printf("\nConnected! Open http://%s/\n", WiFi.localIP().toString().c_str());
 }
 
